@@ -1,0 +1,11 @@
+{
+  "dmmgameplayer": {
+    "appID": "2360381757",
+    "launchID": "10137762452423573504",
+    "launchOnDemand": false,
+    "host": "view",
+    "path": "/page",
+    "requiredQueryParameter": "code",
+    "windowsExecutable": "C:\\Program Files\\DMMGamePlayer\\DMMGamePlayer.exe"
+  }
+}
