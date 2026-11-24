@@ -1,4 +1,4 @@
-.PHONY: build test
+.PHONY: build test bundle
 build: build/url-handler
 
 build/url-handler: main.swift
@@ -7,3 +7,10 @@ build/url-handler: main.swift
 
 test: build
 	sh test.sh
+	sh test-config.sh
+
+
+bundle: build
+	mkdir -p "build/URL Handler.npplugin"
+	install -m 755 build/url-handler "build/URL Handler.npplugin/url-handler"
+	install -m 644 url-handler.conf "build/URL Handler.npplugin/40-url-handler.conf"

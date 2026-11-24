@@ -2,7 +2,7 @@ import AppKit
 import Darwin
 import CoreServices
 
-struct Route: Decodable {
+struct Route: Codable {
     let appID: String
     let launchID: String
     let launchOnDemand: Bool
@@ -17,6 +17,7 @@ enum BridgeError: String, Error {
     case unknownScheme = "This URL scheme has no configured route."
     case noSession = "No matching Wine session is ready."
     case multipleSessions = "More than one matching Wine session is running."
+    case conflictingScheme = "A URL scheme is already assigned to another game or application."
     case registration = "macOS did not select the URL handler for a configured scheme."
     case transport = "Could not communicate with the Wine session."
     case delivery = "The session could not start the Windows URL handler."
@@ -34,7 +35,7 @@ let maximumURLBytes = 16_384
 func routes() throws -> [String: Route] {
     let data = try Data(contentsOf: root.appendingPathComponent("routes.json"))
     let result = try JSONDecoder().decode([String: Route].self, from: data)
-    guard !result.isEmpty, result.allSatisfy({ scheme, route in
+    guard result.allSatisfy({ scheme, route in
         scheme.range(of: #"^[a-z][a-z0-9+.-]*$"#, options: .regularExpression) != nil &&
         !["http", "https", "file", "steam"].contains(scheme) &&
         UInt32(route.appID).map { $0 > 0 && String($0) == route.appID } == true &&
@@ -263,6 +264,186 @@ final class BridgeApp: NSObject, NSApplicationDelegate {
     }
 }
 
+func writePlist(_ schemes: [String], to destination: URL) throws {
+    let info: [String: Any] = [
+        "CFBundleIdentifier": "local.notproton.plugin.url-handler",
+        "CFBundleExecutable": "url-handler",
+        "CFBundleName": "NotProton URL Handler",
+        "CFBundlePackageType": "APPL",
+        "CFBundleVersion": "1",
+        "LSUIElement": true,
+        "CFBundleURLTypes": [
+            ["CFBundleURLName": "NotProton plugin callbacks", "CFBundleTypeRole": "Viewer",
+             "CFBundleURLSchemes": schemes]
+        ]
+    ]
+    let data = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+    try data.write(to: destination, options: .atomic)
+}
+
+func register(_ bundle: URL, schemes: [String]) throws {
+    guard LSRegisterURL(bundle as CFURL, true) == noErr else { throw BridgeError.registration }
+    for scheme in schemes {
+        let probe = URL(string: scheme + ":registration-check")!
+        if NSWorkspace.shared.urlForApplication(toOpen: probe)?.resolvingSymlinksInPath().path == bundle.path {
+            continue
+        }
+        var success: Bool?
+        NSWorkspace.shared.setDefaultApplication(at: bundle, toOpenURLsWithScheme: scheme) { error in
+            DispatchQueue.main.async { success = error == nil }
+        }
+        let deadline = Date().addingTimeInterval(60)
+        while success == nil, Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        }
+        guard success == true,
+              NSWorkspace.shared.urlForApplication(toOpen: probe)?.resolvingSymlinksInPath().path == bundle.path
+        else { throw BridgeError.registration }
+    }
+}
+
+let registry = root.appendingPathComponent("routes.json")
+let pendingRegistry = root.appendingPathComponent("pending-routes.json")
+let bridge = root.appendingPathComponent("NotProton URL Handler.app").resolvingSymlinksInPath()
+let bridgeBinary = bridge.appendingPathComponent("Contents/MacOS/url-handler")
+let lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+
+func withRegistryLock(_ operation: () throws -> Void) throws {
+    let lock = open(root.appendingPathComponent(".registry-lock").path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+    guard lock >= 0 else { throw BridgeError.registration }
+    defer { close(lock) }
+    guard flock(lock, LOCK_EX | LOCK_NB) == 0 else { throw BridgeError.registration }
+    try operation()
+}
+
+func readRegistry(_ file: URL) throws -> [String: Route] {
+    guard fm.fileExists(atPath: file.path) else { return [:] }
+    return try JSONDecoder().decode([String: Route].self, from: Data(contentsOf: file))
+}
+
+func encodeRegistry(_ routes: [String: Route]) throws -> Data {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys]
+    return try encoder.encode(routes)
+}
+
+func isPending() -> Bool {
+    fm.fileExists(atPath: pendingRegistry.path)
+}
+
+func saveRoute(id: String, value: String) throws {
+    let settings = value.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
+    guard let app = UInt32(id), app > 0, String(app) == id, settings.count >= 2,
+          ["0", "1"].contains(settings[0]), ["0", "1"].contains(settings[1]) else {
+        throw BridgeError.invalidConfig
+    }
+    let rawSchemes = settings.count == 3 ? String(settings[2]) : ""
+    let schemes = Set(rawSchemes.lowercased().split(whereSeparator: { $0 == "," || $0.isWhitespace }))
+    guard schemes.count <= 32, schemes.allSatisfy({
+        $0.range(of: #"^[a-z][a-z0-9+.-]{0,62}$"#, options: .regularExpression) != nil &&
+        !["http", "https", "file", "steam"].contains($0)
+    }) else { throw BridgeError.invalidConfig }
+    let original = try readRegistry(registry)
+    var desired = try isPending() ? readRegistry(pendingRegistry) : original
+    let previous = desired
+    desired = desired.filter { $0.value.appID != id }
+    if settings[0] == "1" {
+        let launchID = app >= 0x8000_0000 ? (UInt64(app) << 32) | 0x0200_0000 : UInt64(app)
+        for scheme in schemes.map(String.init) {
+            guard desired[scheme] == nil else { throw BridgeError.conflictingScheme }
+            let old = previous[scheme] ?? original[scheme]
+            let oldForApp = old?.appID == id ? old : nil
+            let dmm = scheme == "dmmgameplayer"
+            desired[scheme] = Route(
+                appID: id, launchID: String(launchID), launchOnDemand: settings[1] == "1",
+                windowsExecutable: oldForApp?.windowsExecutable ?? (dmm ? #"C:\Program Files\DMMGamePlayer\DMMGamePlayer.exe"# : nil),
+                host: oldForApp?.host ?? (dmm ? "view" : nil),
+                path: oldForApp?.path ?? (dmm ? "/page" : nil),
+                requiredQueryParameter: oldForApp?.requiredQueryParameter ?? (dmm ? "code" : nil)
+            )
+        }
+    }
+    let data = try encodeRegistry(desired)
+    if data == (try encodeRegistry(original)), !fm.fileExists(atPath: root.appendingPathComponent("sync-failed").path) {
+        if isPending() { try fm.removeItem(at: pendingRegistry) }
+    } else {
+        try data.write(to: pendingRegistry, options: .atomic)
+    }
+}
+
+func runTool(_ command: String, _ arguments: [String]) throws {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: command)
+    process.arguments = arguments
+    process.standardInput = FileHandle.nullDevice
+    process.standardOutput = FileHandle.nullDevice
+    process.standardError = FileHandle.nullDevice
+    try process.run()
+    process.waitUntilExit()
+    guard process.terminationStatus == 0 else { throw BridgeError.registration }
+}
+
+func declaredSchemes() -> [String] {
+    let info = bridge.appendingPathComponent("Contents/Info.plist")
+    guard let data = try? Data(contentsOf: info),
+          let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+          let types = plist["CFBundleURLTypes"] as? [[String: Any]] else { return [] }
+    return types.flatMap { $0["CFBundleURLSchemes"] as? [String] ?? [] }
+}
+
+func unregisterBridge() throws {
+    guard fm.fileExists(atPath: bridge.path) else { return }
+    let schemes = declaredSchemes()
+    let bridgeSelected = { (scheme: String) in
+        NSWorkspace.shared.urlForApplication(toOpen: URL(string: scheme + ":registration-check")!)?
+            .resolvingSymlinksInPath().path == bridge.path
+    }
+    do {
+        try runTool(lsregister, ["-u", bridge.path])
+    } catch {
+        if schemes.contains(where: bridgeSelected) { throw error }
+    }
+}
+
+func syncRoutes() throws {
+    guard isPending() else { return }
+    let desired = try readRegistry(pendingRegistry)
+    let applied = try readRegistry(registry)
+    let schemes = desired.keys.sorted()
+    if schemes.isEmpty {
+        try unregisterBridge()
+        if fm.fileExists(atPath: bridge.path) { try fm.removeItem(at: bridge) }
+    } else if Set(schemes) != Set(applied.keys) || Set(schemes) != Set(declaredSchemes()) || !fm.fileExists(atPath: bridgeBinary.path) {
+        for scheme in schemes {
+            let probe = URL(string: scheme + ":registration-check")!
+            if let existing = NSWorkspace.shared.urlForApplication(toOpen: probe),
+               existing.resolvingSymlinksInPath().path != bridge.path {
+                throw BridgeError.conflictingScheme
+            }
+        }
+        let stage = root.appendingPathComponent(".bridge-" + UUID().uuidString, isDirectory: true)
+        defer { try? fm.removeItem(at: stage) }
+        let app = stage.appendingPathComponent(bridge.lastPathComponent, isDirectory: true)
+        let binary = app.appendingPathComponent("Contents/MacOS/url-handler")
+        try fm.createDirectory(at: binary.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let installed = root.appendingPathComponent("url-handler")
+        try fm.copyItem(at: fm.fileExists(atPath: installed.path) ? installed : bridgeBinary, to: binary)
+        try writePlist(schemes, to: app.appendingPathComponent("Contents/Info.plist"))
+        try runTool("/usr/bin/codesign", ["--force", "--sign", "-", app.path])
+        if fm.fileExists(atPath: bridge.path) {
+            try unregisterBridge()
+            _ = try fm.replaceItemAt(bridge, withItemAt: app)
+        } else {
+            try fm.moveItem(at: app, to: bridge)
+        }
+        try register(bridge, schemes: schemes)
+    } else {
+        try register(bridge, schemes: schemes)
+    }
+    try encodeRegistry(desired).write(to: registry, options: .atomic)
+    try fm.removeItem(at: pendingRegistry)
+}
+
 do {
     let args = CommandLine.arguments
     if args.count == 5, args[1] == "--session-helper", let parent = Int32(args[2]) {
@@ -270,41 +451,26 @@ do {
     } else if args.count == 3, args[1] == "--deliver" {
         try deliver(args[2], allowLaunch: false)
     } else if args.count == 3, args[1] == "--write-plist" {
-        let schemes = try routes().keys.sorted()
-        let info: [String: Any] = [
-            "CFBundleIdentifier": "local.notproton.plugin.url-handler",
-            "CFBundleExecutable": "url-handler",
-            "CFBundleName": "NotProton URL Handler",
-            "CFBundlePackageType": "APPL",
-            "CFBundleVersion": "1",
-            "LSUIElement": true,
-            "CFBundleURLTypes": [
-                ["CFBundleURLName": "NotProton plugin callbacks", "CFBundleTypeRole": "Viewer",
-                 "CFBundleURLSchemes": schemes]
-            ]
-        ]
-        let data = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
-        try data.write(to: URL(fileURLWithPath: args[2]), options: .atomic)
+        try writePlist(routes().keys.sorted(), to: URL(fileURLWithPath: args[2]))
     } else if args.count == 3, args[1] == "--register" {
-        let bundle = URL(fileURLWithPath: args[2], isDirectory: true).resolvingSymlinksInPath()
-        guard LSRegisterURL(bundle as CFURL, true) == noErr else { throw BridgeError.registration }
-        for scheme in try routes().keys.sorted() {
-            let probe = URL(string: scheme + ":registration-check")!
-            if NSWorkspace.shared.urlForApplication(toOpen: probe)?.resolvingSymlinksInPath().path == bundle.path {
-                continue
+        try register(URL(fileURLWithPath: args[2], isDirectory: true).resolvingSymlinksInPath(), schemes: routes().keys.sorted())
+    } else if args.count == 4, args[1] == "--save-route" {
+        try withRegistryLock { try saveRoute(id: args[2], value: args[3]) }
+    } else if args.count == 2, args[1] == "--pending" {
+        exit(isPending() ? 0 : 1)
+    } else if args.count == 2, args[1] == "--sync" {
+        try withRegistryLock {
+            let failure = root.appendingPathComponent("sync-failed")
+            do {
+                try syncRoutes()
+                if fm.fileExists(atPath: failure.path) { try fm.removeItem(at: failure) }
+            } catch {
+                try? Data("1".utf8).write(to: failure, options: .atomic)
+                throw error
             }
-            var success: Bool?
-            NSWorkspace.shared.setDefaultApplication(at: bundle, toOpenURLsWithScheme: scheme) { error in
-                DispatchQueue.main.async { success = error == nil }
-            }
-            let deadline = Date().addingTimeInterval(60)
-            while success == nil, Date() < deadline {
-                RunLoop.main.run(until: Date().addingTimeInterval(0.1))
-            }
-            guard success == true,
-                  NSWorkspace.shared.urlForApplication(toOpen: probe)?.resolvingSymlinksInPath().path == bundle.path
-            else { throw BridgeError.registration }
         }
+    } else if args.count == 2, args[1] == "--unregister" {
+        try withRegistryLock { try unregisterBridge() }
     } else if args.count == 3, args[1] == "--default-handler", let url = URL(string: args[2]) {
         print(NSWorkspace.shared.urlForApplication(toOpen: url)?.path ?? "no default handler")
     } else if args.count == 1 {

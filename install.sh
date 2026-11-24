@@ -28,6 +28,7 @@ if [ -d "$stage/app/Contents/_CodeSignature" ]; then
 fi
 codesign --verify "$app"
 install -m 600 "$stage/routes.json" "$install_root/routes.json"
+install -m 700 build/url-handler "$install_root/url-handler"
 install -m 600 url-handler.conf "$support/plugins/40-url-handler.conf"
 NP_URL_ROOT="$install_root" build/url-handler --register "$app"
 echo "Installed $app"
