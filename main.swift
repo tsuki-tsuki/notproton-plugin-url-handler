@@ -1,16 +1,7 @@
 import AppKit
 import Darwin
 import CoreServices
-
-struct Route: Codable {
-    let appID: String
-    let launchID: String
-    let launchOnDemand: Bool
-    let windowsExecutable: String?
-    let host: String?
-    let path: String?
-    let requiredQueryParameter: String?
-}
+import CryptoKit
 
 enum BridgeError: String, Error {
     case invalidConfig = "The route configuration is invalid."
@@ -34,27 +25,14 @@ let maximumURLBytes = 16_384
 
 func routes() throws -> [String: Route] {
     let data = try Data(contentsOf: root.appendingPathComponent("routes.json"))
-    let result = try JSONDecoder().decode([String: Route].self, from: data)
-    guard result.allSatisfy({ scheme, route in
-        scheme.range(of: #"^[a-z][a-z0-9+.-]*$"#, options: .regularExpression) != nil &&
-        !["http", "https", "file", "steam"].contains(scheme) &&
-        UInt32(route.appID).map { $0 > 0 && String($0) == route.appID } == true &&
-        UInt64(route.launchID).map { $0 > 0 && String($0) == route.launchID } == true &&
-        (route.windowsExecutable.map { !$0.isEmpty && !$0.hasPrefix("-") } ?? true)
-    }) else { throw BridgeError.invalidConfig }
-    return result
+    return try RouteConfiguration.decode(data)
 }
 
 func route(for value: String) throws -> Route {
     guard value.utf8.count <= maximumURLBytes,
           !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
           let url = URLComponents(string: value), let scheme = url.scheme?.lowercased(),
-          let route = try routes()[scheme],
-          route.host.map({ url.host?.lowercased() == $0.lowercased() }) ?? true,
-          route.path.map({ url.path == $0 }) ?? true,
-          route.requiredQueryParameter.map({ key in
-              url.queryItems?.contains(where: { $0.name == key && !($0.value ?? "").isEmpty }) == true
-          }) ?? true else { throw BridgeError.unknownScheme }
+          let route = try routes()[scheme] else { throw BridgeError.unknownScheme }
     return route
 }
 
@@ -106,13 +84,19 @@ func readURL(_ fd: Int32) throws -> String {
     throw BridgeError.transport
 }
 
-func sessionSocket(_ appID: String) throws -> String? {
+func sessionSocket(_ route: Route) throws -> String? {
     let files = (try? fm.contentsOfDirectory(at: sessions, includingPropertiesForKeys: nil)) ?? []
     let paths = files.compactMap { file -> String? in
         let name = file.lastPathComponent.split(separator: ".", omittingEmptySubsequences: false)
-        guard name.count == 2, name[0] == appID, let pid = Int32(name[1]), pid > 1,
+        guard name.count == 2, name[0] == route.appID, let pid = Int32(name[1]), pid > 1,
               kill(pid, 0) == 0, let path = try? String(contentsOf: file, encoding: .utf8) else { return nil }
-        return path
+        if let record = try? JSONDecoder().decode(SessionRegistration.self, from: Data(path.utf8)) {
+            if let prefix = route.prefix,
+               RouteConfiguration.canonicalPrefix(prefix) != record.prefix { return nil }
+            return record.socket
+        }
+        // Legacy registrations carry only a socket path, so cannot prove an exact prefix.
+        return route.prefix == nil ? path : nil
     }
     guard paths.count < 2 else { throw BridgeError.multipleSessions }
     return paths.first
@@ -124,7 +108,7 @@ func deliver(_ value: String, allowLaunch: Bool) throws {
     let clock = ContinuousClock()
     let deadline = clock.now.advanced(by: .seconds(45))
     repeat {
-        if let path = try sessionSocket(route.appID) {
+        if let path = try sessionSocket(route) {
             let fd = socket(AF_UNIX, SOCK_STREAM, 0)
             guard fd >= 0 else { throw BridgeError.transport }
             defer { close(fd) }
@@ -149,9 +133,9 @@ func deliver(_ value: String, allowLaunch: Bool) throws {
     throw BridgeError.noSession
 }
 
-func runHandler(route: Route, value: String, loader: String, prefix: String) throws {
+func runHandler(value: String, loader: String, prefix: String) throws {
     let process = Process()
-    let arguments = [route.windowsExecutable ?? "start.exe", value]
+    let arguments = ["start.exe", value]
     if loader.contains("/x86_64-unix/") {
         process.executableURL = URL(fileURLWithPath: "/usr/bin/arch")
         process.arguments = ["-x86_64", loader] + arguments
@@ -159,16 +143,13 @@ func runHandler(route: Route, value: String, loader: String, prefix: String) thr
         process.executableURL = URL(fileURLWithPath: loader)
         process.arguments = arguments
     }
-    if let executable = route.windowsExecutable, executable.hasPrefix("/") {
-        process.currentDirectoryURL = URL(fileURLWithPath: executable).deletingLastPathComponent()
+    var childEnv = env.filter { key, _ in
+        !key.hasPrefix("DYLD_") && !key.hasPrefix("STEAM_DYLD_") &&
+        !key.hasPrefix("NOTPROTON_PLUGIN_") && !key.hasPrefix("NOTPROTON_OVERLAY_") &&
+        !["NP_URL_PLUGIN", "NOTPROTON_GAME_LOADER", "NOTPROTON_FEATURE_DYLIBS", "WINEDLLPATH"].contains(key)
     }
-    var childEnv = env
     childEnv["WINEPREFIX"] = prefix
     childEnv["WINELOADER"] = loader
-    childEnv.removeValue(forKey: "DYLD_INSERT_LIBRARIES")
-    childEnv.removeValue(forKey: "STEAM_DYLD_INSERT_LIBRARIES")
-    childEnv.removeValue(forKey: "NOTPROTON_PLUGIN_LIBS")
-    childEnv.removeValue(forKey: "NOTPROTON_PLUGIN_PATCHES")
     process.environment = childEnv
     process.standardInput = FileHandle.nullDevice
     process.standardOutput = FileHandle.nullDevice
@@ -182,8 +163,26 @@ func serve(parent: Int32, loader: String, prefix: String) throws {
         .compactMap { $0 }.first(where: { candidate in UInt32(candidate).map { $0 > 0 && String($0) == candidate } ?? false })
     guard let appID, parent > 1, fm.isExecutableFile(atPath: loader),
           try routes().values.contains(where: { $0.appID == appID }) else { return }
+    guard kill(parent, 0) == 0, prefix.hasPrefix("/"), loader.hasPrefix("/") else { return }
     umask(0o077)
     try fm.createDirectory(at: sessions, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    let identity = URL(fileURLWithPath: prefix).resolvingSymlinksInPath().standardizedFileURL.path
+    let digest = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+    let leases = sessions.appendingPathComponent("leases/\(appID)-\(digest)")
+    try fm.createDirectory(at: leases, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    let gate = open(leases.appendingPathComponent(".gate").path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+    guard gate >= 0 else { throw BridgeError.transport }
+    defer { close(gate) }
+    guard flock(gate, LOCK_EX) == 0 else { throw BridgeError.transport }
+    // The gate serializes attachment against the last listener's final cleanup.
+    try Data().write(to: leases.appendingPathComponent(String(parent)), options: .atomic)
+    let owner = open(leases.appendingPathComponent(".owner").path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+    guard owner >= 0 else { throw BridgeError.transport }
+    defer { close(owner) }
+    if flock(owner, LOCK_EX | LOCK_NB) != 0 {
+        guard errno == EWOULDBLOCK else { throw BridgeError.transport }
+        return // Existing listener now owns this process's lease.
+    }
     var template = Array("/tmp/npurl.XXXXXX".utf8CString)
     guard let directory = mkdtemp(&template) else { throw BridgeError.transport }
     let temporary = String(cString: directory)
@@ -204,10 +203,22 @@ func serve(parent: Int32, loader: String, prefix: String) throws {
     defer { termination.cancel() }
 
     let registration = sessions.appendingPathComponent("\(appID).\(getpid())")
-    try Data(path.utf8).write(to: registration, options: .atomic)
-    defer { try? fm.removeItem(at: registration) }
+    try JSONEncoder().encode(SessionRegistration(socket: path, prefix: identity)).write(to: registration, options: .atomic)
+    defer { _ = flock(gate, LOCK_EX); try? fm.removeItem(at: registration) }
 
-    while stopped.wait(timeout: .now()) == .timedOut, kill(parent, 0) == 0 {
+    guard flock(gate, LOCK_UN) == 0 else { throw BridgeError.transport }
+    while stopped.wait(timeout: .now()) == .timedOut {
+        guard flock(gate, LOCK_EX) == 0 else { throw BridgeError.transport }
+        var living = false
+        for file in try fm.contentsOfDirectory(at: leases, includingPropertiesForKeys: nil) {
+            guard let pid = Int32(file.lastPathComponent), pid > 1 else { continue }
+            if kill(pid, 0) == 0 { living = true }
+            else { try? fm.removeItem(at: file) }
+        }
+        // Keep the gate locked while defers remove registration and release ownership.
+        // A simultaneous attachment then starts a new listener instead of being lost.
+        if !living { break }
+        guard flock(gate, LOCK_UN) == 0 else { throw BridgeError.transport }
         var ready = pollfd(fd: server, events: Int16(POLLIN), revents: 0)
         let result = poll(&ready, 1, 500)
         if result == 0 || (result < 0 && errno == EINTR) { continue }
@@ -218,8 +229,8 @@ func serve(parent: Int32, loader: String, prefix: String) throws {
         do {
             let value = try readURL(fd)
             let route = try route(for: value)
-            guard route.appID == appID else { throw BridgeError.delivery }
-            try runHandler(route: route, value: value, loader: loader, prefix: prefix)
+            guard route.appID == appID, route.prefix.map({ RouteConfiguration.canonicalPrefix($0) == identity }) ?? true else { throw BridgeError.delivery }
+            try runHandler(value: value, loader: loader, prefix: prefix)
             _ = sendAll(fd, Data([1]))
         } catch {
             _ = sendAll(fd, Data([0]))
@@ -312,19 +323,23 @@ func withRegistryLock(_ operation: () throws -> Void) throws {
     let lock = open(root.appendingPathComponent(".registry-lock").path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
     guard lock >= 0 else { throw BridgeError.registration }
     defer { close(lock) }
-    guard flock(lock, LOCK_EX | LOCK_NB) == 0 else { throw BridgeError.registration }
+    // Manager holds this same lock across backup, payload installation and rollback.
+    // Only its direct command child may use the private transaction lease.
+    let lease = env["NP_URL_REGISTRY_LEASE"]
+    let owner = lease?.split(separator: ":").first.flatMap { Int32($0) }
+    let inherited = owner == getppid() && lease != nil &&
+        (try? String(contentsOf: root.appendingPathComponent(".registry-lock"), encoding: .utf8)) == lease
+    guard inherited || flock(lock, LOCK_EX | LOCK_NB) == 0 else { throw BridgeError.registration }
     try operation()
 }
 
 func readRegistry(_ file: URL) throws -> [String: Route] {
     guard fm.fileExists(atPath: file.path) else { return [:] }
-    return try JSONDecoder().decode([String: Route].self, from: Data(contentsOf: file))
+    return try RouteConfiguration.decode(Data(contentsOf: file))
 }
 
 func encodeRegistry(_ routes: [String: Route]) throws -> Data {
-    let encoder = JSONEncoder()
-    encoder.outputFormatting = [.sortedKeys]
-    return try encoder.encode(routes)
+    return try RouteConfiguration.encode(routes)
 }
 
 func isPending() -> Bool {
@@ -345,26 +360,21 @@ func saveRoute(id: String, value: String) throws {
     }) else { throw BridgeError.invalidConfig }
     let original = try readRegistry(registry)
     var desired = try isPending() ? readRegistry(pendingRegistry) : original
-    let previous = desired
     desired = desired.filter { $0.value.appID != id }
     if settings[0] == "1" {
         let launchID = app >= 0x8000_0000 ? (UInt64(app) << 32) | 0x0200_0000 : UInt64(app)
         for scheme in schemes.map(String.init) {
             guard desired[scheme] == nil else { throw BridgeError.conflictingScheme }
-            let old = previous[scheme] ?? original[scheme]
-            let oldForApp = old?.appID == id ? old : nil
-            let dmm = scheme == "dmmgameplayer"
             desired[scheme] = Route(
-                appID: id, launchID: String(launchID), launchOnDemand: settings[1] == "1",
-                windowsExecutable: oldForApp?.windowsExecutable ?? (dmm ? #"C:\Program Files\DMMGamePlayer\DMMGamePlayer.exe"# : nil),
-                host: oldForApp?.host ?? (dmm ? "view" : nil),
-                path: oldForApp?.path ?? (dmm ? "/page" : nil),
-                requiredQueryParameter: oldForApp?.requiredQueryParameter ?? (dmm ? "code" : nil)
+                appID: id, launchID: String(launchID), launchOnDemand: settings[1] == "1", prefix: original[scheme]?.appID == id ? original[scheme]?.prefix : nil
             )
         }
     }
     let data = try encodeRegistry(desired)
-    if data == (try encodeRegistry(original)), !fm.fileExists(atPath: root.appendingPathComponent("sync-failed").path) {
+    let applied = try encodeRegistry(original)
+    let registryData = try? Data(contentsOf: registry)
+    let registryIsCurrent = registryData == nil || registryData == applied
+    if data == applied, registryIsCurrent, !fm.fileExists(atPath: root.appendingPathComponent("sync-failed").path) {
         if isPending() { try fm.removeItem(at: pendingRegistry) }
     } else {
         try data.write(to: pendingRegistry, options: .atomic)
@@ -405,22 +415,21 @@ func unregisterBridge() throws {
     }
 }
 
-func syncRoutes() throws {
+func syncRoutes(allowTakeover: Bool = false) throws {
     guard isPending() else { return }
     let desired = try readRegistry(pendingRegistry)
-    let applied = try readRegistry(registry)
+    let applied = (try? readRegistry(registry)) ?? [:]
     let schemes = desired.keys.sorted()
+    if !allowTakeover {
+        for scheme in schemes {
+            if let existing = NSWorkspace.shared.urlForApplication(toOpen: URL(string: scheme + ":registration-check")!),
+               existing.resolvingSymlinksInPath().path != bridge.path { throw BridgeError.conflictingScheme }
+        }
+    }
     if schemes.isEmpty {
         try unregisterBridge()
         if fm.fileExists(atPath: bridge.path) { try fm.removeItem(at: bridge) }
-    } else if Set(schemes) != Set(applied.keys) || Set(schemes) != Set(declaredSchemes()) || !fm.fileExists(atPath: bridgeBinary.path) {
-        for scheme in schemes {
-            let probe = URL(string: scheme + ":registration-check")!
-            if let existing = NSWorkspace.shared.urlForApplication(toOpen: probe),
-               existing.resolvingSymlinksInPath().path != bridge.path {
-                throw BridgeError.conflictingScheme
-            }
-        }
+    } else if Set(schemes) != Set(applied.keys) || Set(schemes) != Set(declaredSchemes()) || !fm.fileExists(atPath: bridgeBinary.path) || (try? Data(contentsOf: root.appendingPathComponent("url-handler"))) != (try? Data(contentsOf: bridgeBinary)) {
         let stage = root.appendingPathComponent(".bridge-" + UUID().uuidString, isDirectory: true)
         defer { try? fm.removeItem(at: stage) }
         let app = stage.appendingPathComponent(bridge.lastPathComponent, isDirectory: true)
@@ -444,12 +453,55 @@ func syncRoutes() throws {
     try fm.removeItem(at: pendingRegistry)
 }
 
+
+func applyConfiguration(_ desired: [String: Route], allowTakeover: Bool) throws {
+    try RouteConfiguration.validate(desired)
+    if !allowTakeover {
+        for scheme in desired.keys {
+            if let existing = NSWorkspace.shared.urlForApplication(toOpen: URL(string: scheme + ":registration-check")!),
+               existing.resolvingSymlinksInPath().path != bridge.path { throw BridgeError.conflictingScheme }
+        }
+    }
+    let oldRegistry = try? Data(contentsOf: registry)
+    let oldPending = try? Data(contentsOf: pendingRegistry)
+    let backup = root.appendingPathComponent(".apply-backup-" + UUID().uuidString)
+    let hadApp = fm.fileExists(atPath: bridge.path)
+    if hadApp { try fm.copyItem(at: bridge, to: backup) }
+    defer { try? fm.removeItem(at: backup) }
+    do {
+        try encodeRegistry(desired).write(to: pendingRegistry, options: .atomic)
+        try syncRoutes(allowTakeover: allowTakeover)
+        try? fm.removeItem(at: root.appendingPathComponent("sync-failed"))
+    } catch {
+        // Retain the last valid configuration even when macOS registration fails.
+        if let oldRegistry { try? oldRegistry.write(to: registry, options: .atomic) }
+        else { try? fm.removeItem(at: registry) }
+        if let oldPending { try? oldPending.write(to: pendingRegistry, options: .atomic) }
+        else { try? fm.removeItem(at: pendingRegistry) }
+        try? unregisterBridge()
+        try? fm.removeItem(at: bridge)
+        if hadApp {
+            try? fm.copyItem(at: backup, to: bridge)
+            _ = LSRegisterURL(bridge as CFURL, true)
+        }
+        try? Data("1".utf8).write(to: root.appendingPathComponent("sync-failed"), options: .atomic)
+        throw error
+    }
+}
+
+
 do {
     let args = CommandLine.arguments
-    if args.count == 5, args[1] == "--session-helper", let parent = Int32(args[2]) {
-        try serve(parent: parent, loader: args[3], prefix: args[4])
+    if args.count == 4, let parent = Int32(args[1]) {
+        try serve(parent: parent, loader: args[2], prefix: args[3])
     } else if args.count == 3, args[1] == "--deliver" {
         try deliver(args[2], allowLaunch: false)
+    } else if (args.count == 3 || args.count == 4), args[1] == "--apply-config" {
+        guard args.count == 3 || args[3] == "--takeover" else { throw BridgeError.invalidConfig }
+        let desired = try RouteConfiguration.decode(Data(contentsOf: URL(fileURLWithPath: args[2])))
+        try withRegistryLock { try applyConfiguration(desired, allowTakeover: args.count == 4) }
+    } else if args.count == 3, args[1] == "--write-routes" {
+        try encodeRegistry(routes()).write(to: URL(fileURLWithPath: args[2]), options: .atomic)
     } else if args.count == 3, args[1] == "--write-plist" {
         try writePlist(routes().keys.sorted(), to: URL(fileURLWithPath: args[2]))
     } else if args.count == 3, args[1] == "--register" {

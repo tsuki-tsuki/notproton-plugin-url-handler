@@ -1,29 +1,138 @@
 # NotProton URL Handler
 
-A standalone NotProton session-helper plugin that routes macOS custom URLs to the Wine session for a Steam game or shortcut. It needs a NotProton build with [session-helper support](https://github.com/NotProtonNot/NotProton/pull/300).
+Routes macOS custom URLs to a running Windows application under **NotProton
+1.3.0 or newer**, on Rosetta or FEX CrossOver runners. The application must
+register its URL protocol inside the Wine prefix. The full URL is passed as
+one argument to Wine's `start.exe`; the bridge does not interpret login tokens.
 
-## Install from NotProton
+The plugin uses the released `inject = 1` dylib interface. No custom NotProton
+build, session-helper extension, Steam Configure dialog or `.npplugin` installer
+is required. macOS 14 or newer is required by the native bridge.
 
-Run `make bundle` and select `build/URL Handler.npplugin` using **Install Plugin Bundle** on NotProton’s Plugins page. In Steam, open the target shortcut’s **Properties → Compatibility**, enable **macOS URL Handler**, and enter the schemes under **Configure…**. Click **Sync now** when the banner appears, or restart Steam to sync pending changes. Disabling the last enabled route unregisters the bridge at the next sync. Removing the plugin from NotProton unregisters it immediately.
+## Use the standalone manager
 
-For DMM, enter `dmmgameplayer` on the DMM Game Player shortcut. The plugin uses DMM’s executable and validates the callback shape automatically.
+Download `NotProton-URL-Manager.zip`, extract **NotProton URL Manager.app**, and
+open it. Move it to Applications if desired. It bundles the signed universal
+bridge and plugin; no compiler, terminal commands or JSON editing are needed.
 
-## Manual setup
+1. Choose **Add route**, enter a scheme such as `dmmgameplayer`, select the
+   discovered game/shortcut and its exact prefix, and choose launch-on-demand.
+2. Select **Add to draft**, then **Apply changes**. This installs the plugin and
+   registers the native callback handler. macOS may request approval.
+3. Restart Steam after plugin installation and relaunch affected Wine sessions, then enable **macOS URL Handler** in
+   the target's Compatibility page. The manager can close afterward.
 
-1. Copy `routes.dmm.example.json` to `routes.json` and replace the route IDs with those for your shortcut. The example uses the IDs from the development machine. Use a lower-case scheme without the colon.
-2. Run `./install.sh routes.json` from your macOS login session. It builds the native bridge, installs it under `~/Library/Application Support/notproton/plugins/url-bridge/`, and registers the configured schemes with Launch Services. macOS may ask you to approve a change of default handler. Re-run the installer to change which schemes the app declares.
-3. Enable **macOS URL Handler** in the target shortcut’s Steam Compatibility page, then launch the shortcut. For DMM, enable it on the DMM Game Player shortcut and log in through DMM as usual.
+The app discovers mounted Steam libraries, manifests, non-Steam shortcuts and
+existing NotProton prefixes automatically. Run a target once if it has no prefix.
+Unavailable libraries and saved missing targets remain visible. Existing
+`routes.json` is imported automatically; editing a legacy AppID-only route binds
+it to the selected exact prefix while preserving its existing launch ID.
 
-Each route has an `appID` matching the NotProton compatibility app ID and a `launchID` used in Steam’s `steam://rungameid/…` URL. Non-Steam shortcuts can have distinct IDs. Set `launchOnDemand` to `true` to let the bridge request that Steam start the shortcut and wait up to 45 seconds for its helper. The plugin must already be enabled on that shortcut.
+**Install / Repair** reinstalls the bundled payload and re-registers existing
+routes. **More → Reset all routes** unregisters the handler and clears mappings,
+keeping plugin binaries. **More → Uninstall** unregisters and removes this
+product's plugin/handler files; active listener sessions must be closed first.
+Neither action deletes a game prefix or Windows application. Reset/uninstall
+ask for confirmation. Recoverable backups are retained under
+`notproton/backups/url-handler-manager/`.
 
-By default, Wine's `start.exe` dispatches to the Windows protocol handler installed in the prefix. Set `windowsExecutable` when an app expects the callback URL directly as an argument. The DMM example uses that path and also checks the callback’s host, path, and presence of its query parameter.
+If another app owns a scheme, normal Apply refuses to take it over. Use
+**More → Take over route associations** only when intentionally switching its
+macOS default. Customized installed descriptors are detected; the app explains
+that Apply/Repair replaces their settings and retains a backup.
 
-The session helper serves a private Unix socket until the launcher exits or stops it. The macOS app opens on demand and exits after handing off the URL. A handoff acknowledges that the Wine process was started. Authentication is handled by the Windows app. Callback contents are kept out of bridge logs and route files.
+Steam games and shortcuts are supported in this version; arbitrary Wine prefixes
+outside Steam are not. An application's Windows protocol handler must already
+be installed in the selected prefix. For DMM use `dmmgameplayer`. Scheme matching
+routes the full URL, not individual hosts or paths.
 
-## Verification
+Set launch-on-demand to request a Steam launch when no listener is ready. The
+receiver waits up to 45 seconds. This does not automate Windows login. Leave it
+off when the target application should already be running before a callback.
 
-Run `make test` from the repo on macOS. It uses a fake Wine loader and a temporary socket to check URL delivery, scheme filtering, and session cleanup. Run `sh test-sync-launch-services.sh` to exercise registration, scheme changes and unregistration. Run `sh test-launch-services.sh` after building to exercise an actual macOS URL-open event in your login session. It registers and removes a unique test scheme and uses the same fake loader.
+### Optional command-line installation
+
+The separate `notproton-plugin-url-handler.zip` retains the existing standalone
+installer for advanced use. Extract it, copy `routes.example.json` to
+`routes.json`, and run `./install.sh routes.json` from its `url-handler` directory.
+Set `appID` to the compatibility/prefix ID and `launchID` to the Steam rungameid;
+these can differ for non-Steam shortcuts. An optional absolute `prefix` selects
+one exact prefix; omitting it preserves legacy AppID-only routing. Do not run the
+legacy installer concurrently with the manager. Reserved schemes `http`, `https`,
+`file` and `steam` are rejected.
+
+## Change routes from the command line
+
+The installed listener also supports per-AppID changes. This example enables
+one scheme with launch-on-demand off, then applies pending changes:
+
+```sh
+bridge="$HOME/Library/Application Support/notproton/plugins/url-bridge/url-handler"
+"$bridge" --save-route 2360381757 '1 0 dmmgameplayer'
+"$bridge" --sync
+```
+
+The two flags are enable/disable and launch-on-demand. For example,
+`'1 1 dmmgameplayer'` enables cold launch; `'0 0 dmmgameplayer'` removes the route.
+`--save-route` derives a Steam launch ID from the numeric compatibility ID.
+Use JSON and the installer if your shortcut needs an explicit launch ID.
+`--sync` refuses to replace another app's existing scheme handler; use the
+installer and approve the macOS handler change when intentionally switching.
+Removing the last route and syncing unregisters the native app.
+
+Disabling the Steam toggle prevents attachment on the next launch; it does not
+remove the macOS protocol registration. Remove the route or uninstall the bridge
+if you no longer want it to handle that scheme.
+
+## Session lifecycle
+
+The injected bootstrap attaches every Wine process to one listener per AppID
+and prefix. Duplicate process attachments share the listener. It survives a
+launcher exiting while another attached game/helper remains, then removes its
+socket registration after the last process exits. Manager routes select an exact canonical prefix, including when multiple
+prefixes share one AppID. Legacy routes without a prefix reject ambiguous
+sessions. Old plain socket registrations still work for AppID-only routes. A lingering Wine background process can keep a listener alive.
+
+Callbacks launch the original runner loader in the original prefix with plugin
+and overlay injection state removed. Acknowledgment means that the Wine process
+was started, not that the Windows app completed authentication. Callback contents
+are kept out of bridge logs and route files.
+
+## Build and verify
+
+On macOS with Xcode Command Line Tools and Python 3:
+
+```sh
+make test
+make release
+```
+
+The release also includes `dist/NotProton-URL-Manager.zip` with the native app.
+`make manager` builds just the manager app and its bundled payload.
+`make test-manager` runs discovery, route editor and backend fixture tests.
+
+The ZIP is written to `dist/`. `make bundle` is an alias for `make release`;
+old `.npplugin` build artifacts are obsolete.
+
+The tests use temporary prefixes, fake Wine loaders and private sockets. They
+cover URL preservation, scheme validation, route conflicts, shared ownership,
+shutdown, both bootstrap slices, dyld startup injection and late `dlopen`.
+To run the latter through NotProton's actual FEX loader source:
+
+```sh
+NP_URL_TEST_NPLOAD_SOURCE=/path/to/NotProton/plugin-host/npload.c make test
+```
+
+Run `make test-manager-macos` to test manager installation, registration conflicts,
+explicit takeover, repair, reset and uninstall against a unique temporary scheme.
+Run `sh test-sync-launch-services.sh` to test registration changes with unique
+throwaway schemes. Run `sh test-launch-services.sh` for an actual macOS URL-open
+event in your login session. These tests register and clean up only their own
+schemes. They do not test a live Steam cold launch or a real Windows login.
 
 ## Uninstall
 
-Unregister `NotProton URL Handler.app` from Launch Services using `lsregister -u` with its installed path, then remove the `40-url-handler.conf` descriptor and the `url-bridge` folder. The old DMM bridge can be registered again from its original location if needed.
+Run the installed `url-handler --unregister`, then remove
+`plugins/40-url-handler.conf` and `plugins/url-bridge/` from NotProton's support
+directory. Removing only the descriptor in NotProton does not unregister the
+macOS app. Choose another default handler in macOS if needed.

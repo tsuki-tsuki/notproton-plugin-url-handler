@@ -8,7 +8,7 @@ bin="$PWD/build/url-handler"
 test -x "$bin" || { echo 'Missing URL handler executable'; exit 1; }
 mkdir -p "$root/42/pfx"
 cat > "$root/routes.json" <<'JSON'
-{"example-login":{"appID":"42","launchID":"123","launchOnDemand":false}}
+{"example-login":{"appID":"42","launchID":"123","launchOnDemand":false,"host":"old-host","path":"/old-path","requiredQueryParameter":"old-param","windowsExecutable":"old.exe"}}
 JSON
 cat > "$root/wine" <<'LOADER'
 #!/bin/sh
@@ -17,7 +17,7 @@ LOADER
 chmod +x "$root/wine"
 if "$bin" --deliver 'unknown:callback'; then exit 1; fi
 if "$bin" --deliver 'example-login:callback'; then exit 1; fi
-"$bin" --session-helper "$$" "$root/wine" "$root/42/pfx" &
+"$bin" "$$" "$root/wine" "$root/42/pfx" &
 helper=$!
 for attempt in 1 2 3 4 5 6 7 8 9 10; do
   if [ -f "$root/sessions/42.$helper" ]; then break; fi

@@ -16,4 +16,11 @@ if "$bin" --save-route 44 '1 0 BETA'; then exit 1; fi
 "$bin" --sync
 if "$bin" --pending; then exit 1; fi
 test ! -e "$root/routes.json"
+dmm_id=2360381757
+"$bin" --save-route "$dmm_id" '1 0 dmmgameplayer'
+expected='{"dmmgameplayer":{"appID":"2360381757","launchID":"10137762452423573504","launchOnDemand":false}}'
+test "$(cat "$root/pending-routes.json")" = "$expected" || {
+  echo 'Expected only generic route fields for dmmgameplayer'
+  exit 1
+}
 echo 'Per-game routing, conflicts, and empty registry passed'

@@ -1,0 +1,7 @@
+{
+  "example-login": {
+    "appID": "42",
+    "launchID": "42",
+    "launchOnDemand": false
+  }
+}

@@ -7,14 +7,19 @@ fi
 source_routes=$1
 case "$source_routes" in /*) ;; *) source_routes="$PWD/$source_routes";; esac
 cd "$(dirname "$0")"
-make build
-support="$HOME/Library/Application Support/notproton"
+if [ -f Makefile ]; then
+  make build
+else
+  test -x build/url-handler && test -f build/url-handler.dylib
+fi
+support="${NOTPROTON_SUPPORT_DIR:-$HOME/Library/Application Support/notproton}"
 install_root="$support/plugins/url-bridge"
 app="$install_root/NotProton URL Handler.app"
 stage=$(mktemp -d /tmp/npurl-install.XXXXXX)
 trap 'rm -rf "$stage"' EXIT
 umask 077
 cp "$source_routes" "$stage/routes.json"
+NP_URL_ROOT="$stage" build/url-handler --write-routes "$stage/routes.json"
 mkdir -p "$stage/app/Contents/MacOS"
 NP_URL_ROOT="$stage" build/url-handler --write-plist "$stage/app/Contents/Info.plist"
 cp build/url-handler "$stage/app/Contents/MacOS/url-handler"
@@ -29,6 +34,7 @@ fi
 codesign --verify "$app"
 install -m 600 "$stage/routes.json" "$install_root/routes.json"
 install -m 700 build/url-handler "$install_root/url-handler"
+install -m 700 build/url-handler.dylib "$install_root/url-handler.dylib"
 install -m 600 url-handler.conf "$support/plugins/40-url-handler.conf"
 NP_URL_ROOT="$install_root" build/url-handler --register "$app"
 echo "Installed $app"

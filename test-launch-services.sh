@@ -3,7 +3,7 @@ set -eu
 root=$(mktemp -d "$HOME/Library/Application Support/notproton/.npurlmac.XXXXXX")
 scheme="npurltest-$$"
 bin="$PWD/build/url-handler"
-installed="$root/Library/Application Support/notproton/plugins/url-bridge"
+installed="$root/plugins/url-bridge"
 app="$installed/NotProton URL Handler.app"
 lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 helper=
@@ -24,9 +24,9 @@ cat > "$root/wine" <<'LOADER'
 printf '%s\n' "$WINEPREFIX" "$@" > "$NP_URL_ROOT/delivered"
 LOADER
 chmod +x "$root/wine"
-HOME="$root" ./install.sh "$root/routes.json"
+NOTPROTON_SUPPORT_DIR="$root" "${NP_URL_TEST_PACKAGE:-$PWD}/install.sh" "$root/routes.json"
 "$bin" --default-handler "$scheme:registration-check"
-"$bin" --session-helper "$$" "$root/wine" "$root/42/pfx" &
+"$bin" "$$" "$root/wine" "$root/42/pfx" &
 helper=$!
 for attempt in 1 2 3 4 5 6 7 8 9 10; do
   if [ -f "$root/sessions/42.$helper" ]; then break; fi
