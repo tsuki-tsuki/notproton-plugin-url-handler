@@ -51,9 +51,6 @@ def main():
         lines.append(f"- {escape(subject)} ([{sha[:7]}]({base}/commit/{sha}))")
     if not commits:
         lines.append("No new commits since the previous release.")
-    lines += ["", "## Requirements", "", "- NotProton 1.3.0 or newer.", "- See the README for supported runners and installation instructions."]
-    if previous:
-        lines += ["", f"[Full changelog]({base}/compare/{previous[1]}...{args.tag})"]
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text("\n".join(lines) + "\n")
 
