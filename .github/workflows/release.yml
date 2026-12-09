@@ -1,0 +1,58 @@
+name: Release URL Manager
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: macos-15
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate release version
+        shell: bash
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          test "${GITHUB_REF_NAME#v}" = "$(cat VERSION)"
+
+      - name: Enable Rosetta for x86_64 bootstrap tests
+        run: |
+          if ! /usr/bin/arch -x86_64 /usr/bin/true; then
+            sudo /usr/sbin/softwareupdate --install-rosetta --agree-to-license
+          fi
+
+      - name: Test and package self-contained DMG
+        run: |
+          python3 tests/release_notes.py
+          make test release
+
+      - name: Verify release payload
+        run: |
+          codesign --verify --deep --strict "build/manager-app/NotProton URL Manager.app"
+          hdiutil verify "dist/NotProton-URL-Manager-${GITHUB_REF_NAME#v}.dmg"
+
+      - name: Generate changes since previous release
+        run: python3 scripts/release-notes.py "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --output build/release-notes.md
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
+            --generate-notes --notes-file build/release-notes.md \
+            "dist/NotProton-URL-Manager-${GITHUB_REF_NAME#v}.dmg"

@@ -1,5 +1,5 @@
 MACFLAGS = -mmacosx-version-min=14.0
-.PHONY: build test test-manager test-manager-macos manager bundle release
+.PHONY: build test test-manager test-manager-macos manager bundle release dmg cli-release app-zip
 build: build/url-handler build/url-handler.dylib
 
 build/.directory:
@@ -31,8 +31,11 @@ build/url-manager: $(MANAGER_SOURCES) Makefile | build/.directory
 	lipo -create build/url-manager-arm64 build/url-manager-x86_64 -output $@
 	codesign --force --sign - --identifier org.notproton.url-manager $@
 
+build/URLManager.icns: assets/URLManagerIcon.png scripts/build-icon.py | build/.directory
+	python3 scripts/build-icon.py
+
 manager: build/manager.stamp
-build/manager.stamp: build/url-manager build/url-handler build/url-handler.dylib url-handler.conf scripts/package-manager.py
+build/manager.stamp: build/url-manager build/url-handler build/url-handler.dylib build/URLManager.icns url-handler.conf scripts/package-manager.py VERSION
 	python3 scripts/package-manager.py
 	touch $@
 
@@ -56,14 +59,22 @@ build/test-manager-integration: BridgeModels.swift RouteConfiguration.swift Mana
 test-manager-macos: manager build/test-manager-integration
 	./build/test-manager-integration "$(CURDIR)/build/manager-app/NotProton URL Manager.app/Contents/Resources/Payload"
 
-# A standalone installer distribution; stock 1.3.0 has no .npplugin bundle API.
+# The app installs its bundled plugin and receiver; the public release needs only a DMG.
 bundle: release
-release: build manager
+release: dmg
+dmg: manager
+	python3 scripts/package-dmg.py
+
+# Optional developer distributions; these are not GitHub release assets.
+cli-release: build
 	rm -rf build/release
 	mkdir -p build/release/url-handler/build dist
 	cp install.sh url-handler.conf README.md routes.example.json build/release/url-handler/
 	cp build/url-handler build/url-handler.dylib build/release/url-handler/build/
 	rm -f dist/notproton-plugin-url-handler.zip
 	cd build/release && /usr/bin/zip -q -r ../../dist/notproton-plugin-url-handler.zip url-handler
+
+app-zip: manager
+	mkdir -p dist
 	rm -f dist/NotProton-URL-Manager.zip
 	cd build/manager-app && /usr/bin/zip -q -r ../../dist/NotProton-URL-Manager.zip "NotProton URL Manager.app"

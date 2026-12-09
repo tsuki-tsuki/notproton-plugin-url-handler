@@ -11,8 +11,8 @@ is required. macOS 14 or newer is required by the native bridge.
 
 ## Use the standalone manager
 
-Download `NotProton-URL-Manager.zip`, extract **NotProton URL Manager.app**, and
-open it. Move it to Applications if desired. It bundles the signed universal
+Download `NotProton-URL-Manager-0.1.0.dmg`, open it, and drag
+**NotProton URL Manager.app** to Applications. Open the installed app. It bundles the signed universal
 bridge and plugin; no compiler, terminal commands or JSON editing are needed.
 
 1. Choose **Add route**, enter a scheme such as `dmmgameplayer`, select the
@@ -52,8 +52,9 @@ off when the target application should already be running before a callback.
 
 ### Optional command-line installation
 
-The separate `notproton-plugin-url-handler.zip` retains the existing standalone
-installer for advanced use. Extract it, copy `routes.example.json` to
+For advanced source-based use, `make cli-release` builds an optional
+`notproton-plugin-url-handler.zip` containing the standalone installer.
+It is not a public release asset; the DMG app installs everything itself. Extract it, copy `routes.example.json` to
 `routes.json`, and run `./install.sh routes.json` from its `url-handler` directory.
 Set `appID` to the compatibility/prefix ID and `launchID` to the Steam rungameid;
 these can differ for non-Steam shortcuts. An optional absolute `prefix` selects
@@ -107,11 +108,13 @@ make test
 make release
 ```
 
-The release also includes `dist/NotProton-URL-Manager.zip` with the native app.
+The public release is `dist/NotProton-URL-Manager-<version>.dmg` with the
+self-contained native app and an Applications shortcut. No separate plugin ZIP
+is needed. `make app-zip` remains available as a developer convenience.
 `make manager` builds just the manager app and its bundled payload.
 `make test-manager` runs discovery, route editor and backend fixture tests.
 
-The ZIP is written to `dist/`. `make bundle` is an alias for `make release`;
+The DMG is written to `dist/`. `make bundle` is an alias for `make release`;
 old `.npplugin` build artifacts are obsolete.
 
 The tests use temporary prefixes, fake Wine loaders and private sockets. They
@@ -136,3 +139,15 @@ Run the installed `url-handler --unregister`, then remove
 `plugins/40-url-handler.conf` and `plugins/url-bridge/` from NotProton's support
 directory. Removing only the descriptor in NotProton does not unregister the
 macOS app. Choose another default handler in macOS if needed.
+
+## Release automation
+
+`VERSION` contains the current M.m.p version. Push the matching `vM.m.p` tag to
+run GitHub Actions: the workflow tests the bridge/manager, builds and verifies
+the universal app and DMG, then publishes the DMG as a GitHub Release. Notes are
+generated from commits since the previous stable version tag and augmented by
+GitHub's generated notes and changelog link. The initial release covers the
+repository's initial history. The app is ad-hoc signed, not Developer ID notarized.
+
+Commit version/code changes first, create the tag on that commit, push the
+commit, then push the tag. Never move an existing published version tag.
