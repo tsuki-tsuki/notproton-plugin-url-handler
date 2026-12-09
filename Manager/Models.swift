@@ -20,4 +20,5 @@ struct ManagerSnapshot: Sendable {
     var associations: [String: String]
     var descriptorCustomized: Bool = false
     var backupDirectory: String = ""
+    var configurationWarning: String? = nil
 }

@@ -68,7 +68,7 @@ private struct ManagerView: View {
             }
             Divider()
             VStack(alignment: .leading, spacing: 10) {
-                Text("After installing or updating: restart Steam, then enable macOS URL Handler in each target’s Compatibility page. The manager can close; callbacks work independently.")
+                Text("After installation or target changes: restart Steam to refresh plugin visibility, then enable macOS URL Handler in each target’s Compatibility page. The manager can close; callbacks work independently.")
                     .font(.callout).foregroundStyle(.secondary)
                 HStack {
                     Button("Refresh") { refresh() }
@@ -145,6 +145,10 @@ private struct ManagerView: View {
             }
             Text("Active listener sessions: \(snapshot?.activeSessions ?? 0). Enable the Steam plugin for session readiness; listener presence does not confirm Windows sign-in.")
                 .font(.callout).foregroundStyle(.secondary)
+            if let warning = snapshot?.configurationWarning {
+                Text(warning + " Remove or retarget routes before applying changes.")
+                    .font(.callout).foregroundStyle(.orange)
+            }
             if snapshot?.descriptorCustomized == true {
                 Text("The installed plugin descriptor differs from this version. Apply or Repair replaces its settings (including AppID filters) and saves a backup in \(snapshot?.backupDirectory ?? "").")
                     .font(.caption).foregroundStyle(.orange).textSelection(.enabled)

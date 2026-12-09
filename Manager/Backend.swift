@@ -39,6 +39,28 @@ struct ManagerBackend: Sendable {
         guard fm.fileExists(atPath:file.path) else { return [:] }
         return try RouteConfiguration.decode(Data(contentsOf:file))
     }
+    private func scopedDescriptor(_ routes:[String:Route]) throws -> Data? {
+        let appIDs=Set(routes.values.map(\.appID)).sorted { UInt32($0)! < UInt32($1)! }
+        guard !appIDs.isEmpty else {return nil}
+        guard appIDs.count<=16 else {
+            throw RouteConfigurationError(message:"NotProton supports up to 16 selected games in this plugin’s AppID filter.")
+        }
+        let template=try String(contentsOf:payload.appendingPathComponent("url-handler.conf"),encoding:.utf8)
+        let content=template.split(separator:"\n",omittingEmptySubsequences:false).filter { line in
+            line.split(separator:"=",maxSplits:1).first?.trimmingCharacters(in:.whitespaces) != "apps"
+        }.joined(separator:"\n").trimmingCharacters(in:.whitespacesAndNewlines)
+        return Data((content+"\n"+appIDs.map{"apps = \($0)"}.joined(separator:"\n")+"\n").utf8)
+    }
+    private func writeDescriptor(_ data:Data?) throws {
+        guard let data else {
+            if fm.fileExists(atPath:descriptor.path){try fm.removeItem(at:descriptor)}
+            return
+        }
+        let proposal=root.appendingPathComponent(".descriptor-"+UUID().uuidString)
+        defer{try? fm.removeItem(at:proposal)}
+        try data.write(to:proposal,options:.atomic)
+        try installFile(proposal,descriptor,mode:0o600)
+    }
     private func liveSessions() -> [URL] {
         let entries=(try? fm.contentsOfDirectory(at:root.appendingPathComponent("sessions"),includingPropertiesForKeys:nil)) ?? []
         return entries.filter { file in
@@ -49,11 +71,17 @@ struct ManagerBackend: Sendable {
     }
     func snapshot() throws -> ManagerSnapshot {
         let routes=try loadRoutes()
-        let installed=[root.appendingPathComponent("url-handler"),root.appendingPathComponent("url-handler.dylib"),descriptor].allSatisfy { fm.fileExists(atPath:$0.path) }
-        var needsRepair = !installed
-        for (source,destination) in [("url-handler",root.appendingPathComponent("url-handler")),("url-handler.dylib",root.appendingPathComponent("url-handler.dylib")),("url-handler.conf",descriptor)] {
+        let expectedDescriptor:Data?
+        var configurationWarning:String?
+        do {expectedDescriptor=try scopedDescriptor(routes)}
+        catch {expectedDescriptor=nil;configurationWarning=error.localizedDescription}
+        let actualDescriptor=try? Data(contentsOf:descriptor)
+        let installed=[root.appendingPathComponent("url-handler"),root.appendingPathComponent("url-handler.dylib")].allSatisfy {fm.fileExists(atPath:$0.path)} && (routes.isEmpty || actualDescriptor != nil)
+        var needsRepair = !installed || configurationWarning != nil
+        for (source,destination) in [("url-handler",root.appendingPathComponent("url-handler")),("url-handler.dylib",root.appendingPathComponent("url-handler.dylib"))] {
             if (try? Data(contentsOf:payload.appendingPathComponent(source))) != (try? Data(contentsOf:destination)) {needsRepair=true}
         }
+        if actualDescriptor != expectedDescriptor {needsRepair=true}
         var associations:[String:String]=[:]
         let expected=root.appendingPathComponent("NotProton URL Handler.app").resolvingSymlinksInPath().path
         for scheme in routes.keys.sorted() {
@@ -63,10 +91,10 @@ struct ManagerBackend: Sendable {
                 if value != expected {needsRepair=true}
             } else {associations[scheme]="Registration unknown";needsRepair=true}
         }
-        let customized = fm.fileExists(atPath:descriptor.path) &&
-            (try? Data(contentsOf:descriptor)) != (try? Data(contentsOf:payload.appendingPathComponent("url-handler.conf")))
+        let customized = configurationWarning == nil && fm.fileExists(atPath:descriptor.path) &&
+            actualDescriptor != expectedDescriptor
         return ManagerSnapshot(routes:routes,installed:installed,needsRepair:needsRepair,activeSessions:liveSessions().count,associations:associations,
-                               descriptorCustomized:customized,backupDirectory:support.appendingPathComponent("backups/url-handler-manager").path)
+                               descriptorCustomized:customized,backupDirectory:support.appendingPathComponent("backups/url-handler-manager").path,configurationWarning:configurationWarning)
     }
     private func locked<T>(_ action:(String) throws -> T) throws -> T {
         try fm.createDirectory(at:support,withIntermediateDirectories:true)
@@ -127,6 +155,7 @@ struct ManagerBackend: Sendable {
     }
     func apply(_ routes:[String:Route],allowTakeover:Bool=false) throws {
         try RouteConfiguration.validate(routes)
+        let expectedDescriptor=try scopedDescriptor(routes)
         let original = routes.isEmpty ? ((try? loadRoutes()) ?? [:]) : try loadRoutes()
         for (scheme,route) in routes where route != original[scheme] {
             if let prefix=route.prefix {
@@ -147,7 +176,7 @@ struct ManagerBackend: Sendable {
             do {
                 try installFile(payload.appendingPathComponent("url-handler"),root.appendingPathComponent("url-handler"),mode:0o700)
                 try installFile(payload.appendingPathComponent("url-handler.dylib"),root.appendingPathComponent("url-handler.dylib"),mode:0o700)
-                try installFile(payload.appendingPathComponent("url-handler.conf"),descriptor,mode:0o600)
+                try writeDescriptor(expectedDescriptor)
                 let proposal=root.appendingPathComponent(".proposal-"+UUID().uuidString+".json")
                 defer{try? fm.removeItem(at:proposal)}
                 try RouteConfiguration.encode(routes).write(to:proposal,options:.atomic)

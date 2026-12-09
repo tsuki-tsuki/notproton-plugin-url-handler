@@ -18,7 +18,9 @@ or JSON editing.
 1. Choose **Add route**, enter a scheme such as `dmmgameplayer`, select the
    discovered game/shortcut and its exact prefix, and choose launch-on-demand.
 2. Select **Add to draft**, then **Apply changes**. This installs the plugin and
-   registers the native callback handler. macOS may request approval.
+   registers the native callback handler. The installed plugin is filtered to
+   the AppIDs selected in your routes, so its Compatibility toggle appears only
+   for those games/shortcuts. macOS may request approval.
 3. Restart Steam after plugin installation and relaunch affected Wine sessions.
    Enable **macOS URL Handler** in the target’s Compatibility page. The manager
    can close afterward.
@@ -30,7 +32,7 @@ saved automatically by Apply changes and loaded when you reopen the manager.
 
 **Install / Repair** reinstalls the bundled payload and re-registers existing
 routes. **More → Reset all routes** unregisters the handler and clears mappings,
-keeping plugin binaries. **More → Uninstall** unregisters and removes this
+keeping the handler binaries installed and hiding the Compatibility toggle. **More → Uninstall** unregisters and removes this
 product's plugin/handler files; active listener sessions must be closed first.
 Neither action deletes a game prefix or Windows application. Reset/uninstall
 ask for confirmation. Recoverable backups are retained under
@@ -45,6 +47,12 @@ Steam games and shortcuts are supported in this version; arbitrary Wine prefixes
 outside Steam are not. An application's Windows protocol handler must already
 be installed in the selected prefix. For DMM use `dmmgameplayer`. Scheme matching
 routes the full URL, not individual hosts or paths.
+
+The AppID filter is updated when you add, remove or retarget routes. Multiple
+schemes for one game share one filter entry; with no routes, no Compatibility
+entry is installed. Restart Steam after target changes to refresh its plugin
+list. NotProton allows up to 16 distinct game AppIDs in this filter. Visibility
+is keyed by AppID; URL delivery still targets the exact prefix you selected.
 
 Set launch-on-demand to request a Steam launch when no listener is ready. The
 receiver waits up to 45 seconds. This does not automate Windows login. Leave it
@@ -69,18 +77,23 @@ one scheme with launch-on-demand off, then applies pending changes:
 
 ```sh
 bridge="$HOME/Library/Application Support/notproton/plugins/url-bridge/url-handler"
-"$bridge" --save-route 2784519306 '1 0 dmmgameplayer'
+"$bridge" --save-route '<dmm-game-app-id>' '1 0 dmmgameplayer'
 "$bridge" --sync
 ```
 
-The example AppID `2784519306` is made up; replace it with your target’s ID.
+Replace `<dmm-game-app-id>` with the compatibility AppID of your own DMM
+shortcut before running this command. The placeholder deliberately is not a
+valid ID. In the manager, select DMM’s discovered game/prefix instead of entering
+an ID manually.
 The two flags are enable/disable and launch-on-demand. For example,
 `'1 1 dmmgameplayer'` enables cold launch; `'0 0 dmmgameplayer'` removes the route.
 `--save-route` derives a Steam launch ID from the numeric compatibility ID.
 Use JSON and the installer if your shortcut needs an explicit launch ID.
 `--sync` refuses to replace another app's existing scheme handler; use the
 installer and approve the macOS handler change when intentionally switching.
-Removing the last route and syncing unregisters the native app.
+Removing the last route and syncing unregisters the native app. After changing
+targets through the CLI, choose **Install / Repair** in the manager to refresh
+the plugin’s AppID filter, then restart Steam.
 
 Disabling the Steam toggle prevents attachment on the next launch; it does not
 remove the macOS protocol registration. Remove the route or uninstall the bridge
@@ -102,7 +115,7 @@ are kept out of bridge logs and route files.
 
 ## Build and verify
 
-On macOS with Xcode Command Line Tools and Python 3:
+On macOS with Xcode 26 or newer selected for command-line builds and Python 3:
 
 ```sh
 make test

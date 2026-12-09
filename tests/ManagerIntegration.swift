@@ -17,6 +17,8 @@ import Darwin
   let scheme="npurlmanager-\(getpid())"
   let routes=[scheme:Route(appID:"42",launchID:"42",launchOnDemand:false,prefix:prefix.path)]
   try backend.apply(routes)
+  let descriptorText=try String(contentsOf:backend.descriptor,encoding:.utf8)
+  assert(descriptorText.contains("apps = 42"))
   let first=try backend.snapshot();assert(first.installed && !first.needsRepair && first.associations[scheme]=="Registered")
   do {try second.apply(routes);assertionFailure("another app's default was replaced without takeover")}catch{}
   let afterConflict=try backend.loadRoutes();assert(afterConflict==routes)
@@ -35,7 +37,8 @@ import Darwin
   try fm.removeItem(at:lease)
   try backend.reset()
   let empty=try backend.loadRoutes();assert(empty.isEmpty)
-  assert(fm.fileExists(atPath:backend.descriptor.path))
+  assert(!fm.fileExists(atPath:backend.descriptor.path))
+  assert(fm.fileExists(atPath:backend.root.appendingPathComponent("url-handler.dylib").path))
   try backend.uninstall()
   assert(!fm.fileExists(atPath:backend.descriptor.path))
   assert(fm.fileExists(atPath:prefix.path))

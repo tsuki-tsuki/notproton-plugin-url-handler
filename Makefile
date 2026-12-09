@@ -31,7 +31,7 @@ build/url-manager: $(MANAGER_SOURCES) Makefile | build/.directory
 	lipo -create build/url-manager-arm64 build/url-manager-x86_64 -output $@
 	codesign --force --sign - --identifier org.notproton.url-manager $@
 
-build/URLManager.icns: assets/URLManagerIcon.png scripts/build-icon.py | build/.directory
+build/URLManager.icns: assets/AppIcon.icon/icon.json assets/AppIcon.icon/Assets/Artwork.png scripts/build-icon.py | build/.directory
 	python3 scripts/build-icon.py
 
 manager: build/manager.stamp

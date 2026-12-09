@@ -1,7 +1,7 @@
 {
   "example-login": {
-    "appID": "42",
-    "launchID": "42",
+    "appID": "<game-app-id>",
+    "launchID": "<steam-launch-id>",
     "launchOnDemand": false
   }
 }

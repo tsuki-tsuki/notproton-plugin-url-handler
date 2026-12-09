@@ -1,7 +1,7 @@
 {
   "dmmgameplayer": {
-    "appID": "2360381757",
-    "launchID": "10137762452423573504",
+    "appID": "<dmm-game-app-id>",
+    "launchID": "<dmm-game-launch-id>",
     "launchOnDemand": false
   }
 }
